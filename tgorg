@@ -1,0 +1,686 @@
+#!/usr/bin/env bash
+# ╔══════════════════════════════════════════════════════════════╗
+# ║   TGORG  —  Telegram Download Organiser TUI                 ║
+# ║   Fedora / Linux Desktop                                    ║
+# ║                                                             ║
+# ║   Solves:                                                   ║
+# ║   • Telegram dumps everything in one flat folder            ║
+# ║   • Moving files breaks Telegram's reference → re-download  ║
+# ║   • No organisation by type / date / chat                   ║
+# ║                                                             ║
+# ║   Strategy: SYMLINK not MOVE                                ║
+# ║   Files stay where Telegram expects them.                   ║
+# ║   Organised folder gets symlinks → no re-downloads ever.    ║
+# ╚══════════════════════════════════════════════════════════════╝
+# Usage: chmod +x tgorg.sh && ./tgorg.sh
+
+# ── Colours ──────────────────────────────────────────────────
+RST='\033[0m'; BOLD='\033[1m'; DIM='\033[2m'
+LR='\033[1;31m'; LG='\033[1;32m'; LY='\033[1;33m'
+LB='\033[1;36m'; LM='\033[1;35m'; W='\033[1;37m'
+R='\033[0;31m';  G='\033[0;32m';  Y='\033[0;33m'
+DK='\033[2;37m'; BG_='\033[40m'
+
+# ── Config ────────────────────────────────────────────────────
+CFG_DIR="$HOME/.config/tgorg"
+CFG_FILE="$CFG_DIR/config"
+LOG_FILE="$CFG_DIR/tgorg.log"
+WATCH_PID_FILE="$CFG_DIR/watcher.pid"
+mkdir -p "$CFG_DIR"
+
+# Defaults
+DEFAULT_TG_DIR="$HOME/Downloads/Telegram Desktop"
+DEFAULT_ORG_DIR="$HOME/Documents/Telegram"
+DEFAULT_STRUCTURE="type"   # type | date | type-date | flat
+
+[[ -f "$CFG_FILE" ]] && source "$CFG_FILE"
+TG_DIR="${TG_DIR:-$DEFAULT_TG_DIR}"
+ORG_DIR="${ORG_DIR:-$DEFAULT_ORG_DIR}"
+STRUCTURE="${STRUCTURE:-$DEFAULT_STRUCTURE}"
+
+save_cfg() {
+  cat > "$CFG_FILE" <<EOF
+TG_DIR="$TG_DIR"
+ORG_DIR="$ORG_DIR"
+STRUCTURE="$STRUCTURE"
+EOF
+}
+
+# ── Helpers ───────────────────────────────────────────────────
+press_enter() { echo -e "\n${DIM}  [Enter] to continue…${RST}"; read -r; }
+separator()   { echo -e "${DK}  ──────────────────────────────────────────────────${RST}"; }
+log()         { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG_FILE"; }
+
+banner() {
+  clear
+  echo -e "${LB}${BOLD}"
+  echo "  ╔════════════════════════════════════════════════════╗"
+  echo "  ║   📁  T G O R G  —  Telegram Download Organiser   ║"
+  echo "  ╚════════════════════════════════════════════════════╝${RST}"
+  echo -e "  ${DIM}Watch  → ${LY}$TG_DIR${RST}"
+  echo -e "  ${DIM}Sorted → ${LY}$ORG_DIR${RST}"
+  echo -e "  ${DIM}Mode   → ${LY}$STRUCTURE${RST}"
+  separator
+}
+
+# Human-readable size
+hr_size() {
+  local bytes=$1
+  if   (( bytes >= 1073741824 )); then printf "%.1f GB" "$(echo "scale=1; $bytes/1073741824" | bc)"
+  elif (( bytes >= 1048576 ))   ; then printf "%.1f MB" "$(echo "scale=1; $bytes/1048576"    | bc)"
+  elif (( bytes >= 1024 ))      ; then printf "%.1f KB" "$(echo "scale=1; $bytes/1024"        | bc)"
+  else printf "%d B" "$bytes"
+  fi
+}
+
+# ── File type classifier ───────────────────────────────────────
+# Returns a category folder name for a given filename
+classify() {
+  local f="${1,,}"  # lowercase
+  case "$f" in
+    *.pdf)                              echo "PDFs" ;;
+    *.doc|*.docx|*.odt|*.rtf|*.pages)  echo "Documents" ;;
+    *.xls|*.xlsx|*.ods|*.csv)          echo "Spreadsheets" ;;
+    *.ppt|*.pptx|*.odp|*.key)          echo "Presentations" ;;
+    *.jpg|*.jpeg|*.png|*.gif|*.webp|\
+    *.bmp|*.tiff|*.heic|*.svg)         echo "Images" ;;
+    *.mp4|*.mkv|*.avi|*.mov|*.webm|\
+    *.flv|*.wmv|*.m4v|*.3gp)           echo "Videos" ;;
+    *.mp3|*.flac|*.ogg|*.wav|*.aac|\
+    *.m4a|*.opus|*.wma)                echo "Audio" ;;
+    *.zip|*.tar|*.gz|*.bz2|*.xz|\
+    *.7z|*.rar|*.zst|*.tar.gz)         echo "Archives" ;;
+    *.py|*.js|*.ts|*.sh|*.bash|\
+    *.c|*.cpp|*.h|*.java|*.go|\
+    *.rs|*.rb|*.php|*.html|*.css|\
+    *.json|*.yaml|*.yml|*.toml|\
+    *.xml|*.sql|*.md|*.txt)            echo "Code-Text" ;;
+    *.apk|*.deb|*.rpm|*.exe|*.dmg|\
+    *.AppImage|*.flatpak)              echo "Installers" ;;
+    *.epub|*.mobi|*.azw|*.fb2)         echo "eBooks" ;;
+    *)                                 echo "Other" ;;
+  esac
+}
+
+# Build the destination subfolder based on STRUCTURE setting
+dest_subdir() {
+  local filepath="$1"
+  local fname; fname=$(basename "$filepath")
+  local type;  type=$(classify "$fname")
+  local date;  date=$(date -r "$filepath" '+%Y-%m' 2>/dev/null || date '+%Y-%m')
+
+  case "$STRUCTURE" in
+    type)      echo "$type" ;;
+    date)      echo "$date" ;;
+    type-date) echo "$type/$date" ;;
+    flat)      echo "" ;;
+    *)         echo "$type" ;;
+  esac
+}
+
+# ── Core: symlink a file into the organised folder ────────────
+# Leaves original untouched. Telegram never notices.
+symlink_file() {
+  local src="$1"          # absolute path to original file in TG_DIR
+  local dry="${2:-false}" # true = preview only
+
+  [[ ! -f "$src" ]] && return 1
+
+  local fname; fname=$(basename "$src")
+  local subdir; subdir=$(dest_subdir "$src")
+  local destdir="$ORG_DIR/$subdir"
+  local dest="$destdir/$fname"
+
+  # Already a symlink pointing here?
+  if [[ -L "$dest" ]] && [[ "$(readlink -f "$dest")" == "$(readlink -f "$src")" ]]; then
+    return 2  # already organised
+  fi
+
+  # Handle name collision — append _2, _3 etc
+  if [[ -e "$dest" ]]; then
+    local base="${fname%.*}" ext="${fname##*.}"
+    [[ "$base" == "$fname" ]] && ext="" || ext=".$ext"
+    local n=2
+    while [[ -e "$destdir/${base}_${n}${ext}" ]]; do (( n++ )); done
+    dest="$destdir/${base}_${n}${ext}"
+  fi
+
+  if $dry; then
+    printf "  ${DK}%-40s${RST} → ${LB}%s${RST}\n" \
+      "${fname:0:40}" "${subdir:-/}/${dest##*/}"
+    return 0
+  fi
+
+  mkdir -p "$destdir"
+  ln -s "$src" "$dest" && log "LINK $src → $dest"
+}
+
+# ── Count files in TG_DIR ─────────────────────────────────────
+count_tg_files() {
+  find "$TG_DIR" -maxdepth 1 -type f 2>/dev/null | wc -l
+}
+
+count_already_linked() {
+  # Count files in TG_DIR that already have a symlink in ORG_DIR
+  local count=0
+  while IFS= read -r f; do
+    local fname; fname=$(basename "$f")
+    find "$ORG_DIR" -name "$fname" -type l 2>/dev/null | grep -q . && (( count++ ))
+  done < <(find "$TG_DIR" -maxdepth 1 -type f 2>/dev/null)
+  echo $count
+}
+
+# ════════════════════════════════════════════════════════════
+#   1. ORGANISE NOW  (bulk symlink everything)
+# ════════════════════════════════════════════════════════════
+
+organise_now() {
+  banner
+  echo -e "  ${LG}▶ Organise Now${RST}\n"
+
+  if [[ ! -d "$TG_DIR" ]]; then
+    echo -e "  ${LR}✗ Telegram download folder not found:${RST}"
+    echo -e "  ${DK}  $TG_DIR${RST}"
+    echo -e "  ${DIM}  Check Settings to set the correct path.${RST}"
+    press_enter; return
+  fi
+
+  local total; total=$(count_tg_files)
+  echo -e "  ${W}Files in Telegram folder:${RST} ${LY}$total${RST}\n"
+
+  if (( total == 0 )); then
+    echo -e "  ${DK}  Nothing to organise.${RST}"
+    press_enter; return
+  fi
+
+  # Preview
+  echo -e "  ${W}Preview — what will be linked:${RST}\n"
+  local new=0 already=0 skipped=0
+
+  while IFS= read -r f; do
+    local result
+    symlink_file "$f" true
+    local rc=$?
+    case $rc in
+      0) (( new++ ))     ;;
+      2) (( already++ )) ;;
+      *) (( skipped++ )) ;;
+    esac
+  done < <(find "$TG_DIR" -maxdepth 1 -type f | sort)
+
+  echo ""
+  echo -e "  ${LG}New to link:${RST}       $new"
+  echo -e "  ${DK}Already linked:${RST}    $already"
+  echo -e "  ${Y}Skipped (error):${RST}   $skipped"
+  echo ""
+
+  if (( new == 0 )); then
+    echo -e "  ${LG}✓ Everything is already organised.${RST}"
+    press_enter; return
+  fi
+
+  echo -ne "  ${LY}Create $new symlinks now? [y/N]: ${RST}"; read -r yn
+  [[ ! "$yn" =~ ^[Yy]$ ]] && return
+
+  echo ""
+  local done_count=0
+  while IFS= read -r f; do
+    symlink_file "$f" false
+    local rc=$?
+    if [[ $rc -eq 0 ]]; then
+      (( done_count++ ))
+      printf "\r  ${LG}Linked: %d / %d${RST}  " "$done_count" "$new"
+    fi
+  done < <(find "$TG_DIR" -maxdepth 1 -type f | sort)
+
+  echo -e "\n\n  ${LG}✓ Done! $done_count files organised into:${RST}"
+  echo -e "  ${LY}  $ORG_DIR${RST}"
+  log "BULK_ORGANISE new=$done_count"
+  press_enter
+}
+
+# ════════════════════════════════════════════════════════════
+#   2. WATCHER  (auto-organise new downloads in background)
+# ════════════════════════════════════════════════════════════
+
+watcher_running() {
+  [[ -f "$WATCH_PID_FILE" ]] && kill -0 "$(cat "$WATCH_PID_FILE")" 2>/dev/null
+}
+
+start_watcher() {
+  if watcher_running; then
+    echo -e "  ${Y}⚠  Watcher already running (pid $(cat "$WATCH_PID_FILE")).${RST}"
+    press_enter; return
+  fi
+
+  if ! command -v inotifywait &>/dev/null; then
+    echo -e "  ${LR}✗ inotifywait not found.${RST}"
+    echo -e "  ${DIM}  Install with: sudo dnf install inotify-tools${RST}"
+    press_enter; return
+  fi
+
+  mkdir -p "$TG_DIR" "$ORG_DIR"
+
+  # Launch background watcher
+  (
+    inotifywait -m -e close_write -e moved_to \
+      --format '%w%f' "$TG_DIR" 2>/dev/null \
+    | while IFS= read -r newfile; do
+        sleep 0.5  # wait for write to fully finish
+        [[ -f "$newfile" ]] || continue
+        symlink_file "$newfile" false
+        local fname; fname=$(basename "$newfile")
+        local type;  type=$(classify "$fname")
+        local size;  size=$(hr_size "$(stat -c%s "$newfile" 2>/dev/null || echo 0)")
+        log "AUTO_LINK [$type] $fname ($size)"
+        # Desktop notification if available
+        command -v notify-send &>/dev/null && \
+          notify-send "📁 TGOrg" "Organised: $fname → $type" \
+            --icon=folder --expire-time=3000 2>/dev/null
+      done
+  ) &
+
+  echo $! > "$WATCH_PID_FILE"
+  log "WATCHER_START pid=$!"
+  echo -e "  ${LG}✓ Watcher started (pid $!).${RST}"
+  echo -e "  ${DIM}  New Telegram downloads will be auto-organised.${RST}"
+  echo -e "  ${DIM}  You'll get a desktop notification for each file.${RST}"
+}
+
+stop_watcher() {
+  if ! watcher_running; then
+    echo -e "  ${Y}⚠  Watcher is not running.${RST}"
+    return
+  fi
+  local pid; pid=$(cat "$WATCH_PID_FILE")
+  kill "$pid" 2>/dev/null
+  pkill -P "$pid" 2>/dev/null  # kill inotifywait child
+  rm -f "$WATCH_PID_FILE"
+  log "WATCHER_STOP"
+  echo -e "  ${LG}✓ Watcher stopped.${RST}"
+}
+
+watcher_menu() {
+  banner
+  echo -e "  ${LM}👁  Auto-Watcher${RST}\n"
+
+  local status="${LR}● STOPPED${RST}"
+  local pid_str=""
+  if watcher_running; then
+    status="${LG}● RUNNING${RST}"
+    pid_str="  ${DK}pid $(cat "$WATCH_PID_FILE")${RST}"
+  fi
+
+  echo -e "  Status: $status$pid_str\n"
+  echo -e "  ${DIM}Watches Telegram's download folder in the background.${RST}"
+  echo -e "  ${DIM}Every new file gets instantly symlinked into your organised folder.${RST}"
+  echo -e "  ${DIM}Requires: inotify-tools  (sudo dnf install inotify-tools)${RST}\n"
+
+  echo -e "  ${LG}1)${RST} Start watcher"
+  echo -e "  ${LR}2)${RST} Stop watcher"
+  echo -e "  ${LB}3)${RST} View watcher log"
+  echo -e "  ${W}0)${RST} Back"
+  separator
+  echo -ne "  ${LB}Choice: ${RST}"; read -r c
+  case "$c" in
+    1) echo ""; start_watcher; press_enter ;;
+    2) echo ""; stop_watcher;  press_enter ;;
+    3)
+      echo -e "\n${DK}  Recent watcher events:${RST}\n"
+      grep 'AUTO_LINK\|WATCHER' "$LOG_FILE" 2>/dev/null | tail -30 \
+        | while IFS= read -r line; do echo -e "  ${DK}$line${RST}"; done
+      press_enter
+      ;;
+    0) return ;;
+  esac
+}
+
+# ════════════════════════════════════════════════════════════
+#   3. DUPLICATE DETECTOR
+# ════════════════════════════════════════════════════════════
+
+find_duplicates() {
+  banner
+  echo -e "  ${LY}🔍 Duplicate Detector${RST}\n"
+  echo -e "  ${DIM}Finds files that exist both in real form AND as a symlink,${RST}"
+  echo -e "  ${DIM}or appear more than once across your organised folders.${RST}\n"
+
+  echo -e "  ${DK}Scanning…${RST}"
+
+  # Find all real files in TG_DIR and check for symlinks pointing to them in ORG_DIR
+  local dupes=0
+  local space_wasted=0
+
+  declare -A seen_hashes
+
+  while IFS= read -r f; do
+    [[ -L "$f" ]] && continue  # skip symlinks themselves
+    local fname; fname=$(basename "$f")
+    local fsize; fsize=$(stat -c%s "$f" 2>/dev/null || echo 0)
+
+    # Check if this file appears as a real copy (not symlink) elsewhere in ORG_DIR
+    while IFS= read -r dup; do
+      [[ -L "$dup" ]] && continue  # symlinks are fine, not duplicates
+      [[ "$dup" == "$f" ]] && continue
+      echo -e "  ${LR}DUP${RST}  ${LY}$(basename "$dup")${RST}"
+      echo -e "       ${DK}orig: $f${RST}"
+      echo -e "       ${DK}copy: $dup${RST}"
+      echo -e "       ${DK}size: $(hr_size $fsize)${RST}"
+      echo ""
+      (( dupes++ ))
+      (( space_wasted += fsize ))
+    done < <(find "$ORG_DIR" -name "$fname" ! -type l 2>/dev/null)
+
+  done < <(find "$TG_DIR" -maxdepth 1 -type f 2>/dev/null)
+
+  if (( dupes == 0 )); then
+    echo -e "\r  ${LG}✓ No duplicates found. Your organised folder uses symlinks correctly.${RST}"
+  else
+    echo -e "  ${W}Found ${LR}$dupes${W} duplicate(s) wasting ${LY}$(hr_size $space_wasted)${RST}\n"
+    echo -e "  ${DIM}These are real file copies, not symlinks.${RST}"
+    echo -e "  ${DIM}You can replace them with symlinks to save space.${RST}\n"
+    echo -ne "  ${LY}Replace duplicates with symlinks? [y/N]: ${RST}"; read -r yn
+    if [[ "$yn" =~ ^[Yy]$ ]]; then
+      local fixed=0
+      while IFS= read -r f; do
+        [[ -L "$f" ]] && continue
+        local fname; fname=$(basename "$f")
+        while IFS= read -r dup; do
+          [[ -L "$dup" ]] && continue
+          [[ "$dup" == "$f" ]] && continue
+          rm "$dup" && ln -s "$f" "$dup" && (( fixed++ ))
+          log "DUP_FIX $dup → symlink of $f"
+        done < <(find "$ORG_DIR" -name "$fname" ! -type l 2>/dev/null)
+      done < <(find "$TG_DIR" -maxdepth 1 -type f 2>/dev/null)
+      echo -e "  ${LG}✓ Fixed $fixed duplicates.${RST}"
+    fi
+  fi
+
+  press_enter
+}
+
+# ════════════════════════════════════════════════════════════
+#   4. FUZZY FILE FINDER
+# ════════════════════════════════════════════════════════════
+
+file_finder() {
+  banner
+  echo -e "  ${LB}🔎 Find File${RST}\n"
+  echo -e "  ${DIM}Searches across both Telegram folder and your organised folder.${RST}\n"
+
+  echo -ne "  ${LB}▶ Search (name/ext/keyword): ${RST}"; read -r query
+  [[ -z "$query" ]] && return
+
+  echo -e "\n${DK}  Results for '${LY}$query${DK}':${RST}\n"
+
+  local count=0
+  declare -a results
+
+  while IFS= read -r f; do
+    results+=("$f")
+    (( count++ ))
+  done < <(find "$TG_DIR" "$ORG_DIR" -iname "*${query}*" 2>/dev/null | sort -u)
+
+  if (( count == 0 )); then
+    echo -e "  ${DK}No files found.${RST}"
+    press_enter; return
+  fi
+
+  # Display results
+  local i=1
+  for f in "${results[@]}"; do
+    local fname; fname=$(basename "$f")
+    local fsize; fsize=$(stat -c%s "$f" 2>/dev/null || echo 0)
+    local fdate; fdate=$(date -r "$f" '+%Y-%m-%d' 2>/dev/null || echo "?")
+    local ftype; ftype=$(classify "$fname")
+    local link_marker=""
+    [[ -L "$f" ]] && link_marker="${DK} [symlink]${RST}"
+
+    printf "  ${LB}%2d)${RST}  ${W}%-40s${RST}  ${DK}%s${RST}  ${LY}%-6s${RST}  ${M}%s${RST}%b\n" \
+      "$i" "${fname:0:40}" "$fdate" "$(hr_size $fsize)" "$ftype" "$link_marker"
+    (( i++ ))
+  done
+
+  echo ""
+  echo -e "  ${DIM}Actions: [o] open file  [d] open directory  [Enter] back${RST}"
+  echo -ne "  ${LB}Choice (number + action, e.g. 3o): ${RST}"; read -r action
+
+  if [[ "$action" =~ ^([0-9]+)([od])$ ]]; then
+    local idx=$(( ${BASH_REMATCH[1]} - 1 ))
+    local act="${BASH_REMATCH[2]}"
+    local chosen="${results[$idx]}"
+    if [[ -n "$chosen" ]]; then
+      if [[ "$act" == "o" ]]; then
+        xdg-open "$chosen" 2>/dev/null &
+        echo -e "  ${LG}✓ Opening…${RST}"
+      else
+        xdg-open "$(dirname "$chosen")" 2>/dev/null &
+        echo -e "  ${LG}✓ Opening folder…${RST}"
+      fi
+    fi
+  fi
+
+  press_enter
+}
+
+# ════════════════════════════════════════════════════════════
+#   5. STATS & OVERVIEW
+# ════════════════════════════════════════════════════════════
+
+show_stats() {
+  banner
+  echo -e "  ${W}${BOLD}◈ Storage Overview${RST}\n"
+
+  # TG folder stats
+  echo -e "  ${LY}Telegram Downloads Folder:${RST}  ${DK}$TG_DIR${RST}"
+  if [[ -d "$TG_DIR" ]]; then
+    local tg_total; tg_total=$(find "$TG_DIR" -maxdepth 1 -type f 2>/dev/null | wc -l)
+    local tg_size;  tg_size=$(du -sh "$TG_DIR" 2>/dev/null | cut -f1)
+    echo -e "  Files: ${LY}$tg_total${RST}   Size: ${LY}$tg_size${RST}\n"
+
+    # Breakdown by type
+    echo -e "  ${W}By type:${RST}\n"
+    declare -A type_count type_bytes
+    while IFS= read -r f; do
+      local fname; fname=$(basename "$f")
+      local t; t=$(classify "$fname")
+      local sz; sz=$(stat -c%s "$f" 2>/dev/null || echo 0)
+      type_count[$t]=$(( ${type_count[$t]:-0} + 1 ))
+      type_bytes[$t]=$(( ${type_bytes[$t]:-0} + sz ))
+    done < <(find "$TG_DIR" -maxdepth 1 -type f 2>/dev/null)
+
+    # Sort by count descending
+    for t in "${!type_count[@]}"; do
+      echo "${type_count[$t]} $t ${type_bytes[$t]}"
+    done | sort -rn | while read -r cnt t bytes; do
+      printf "  ${LB}  %-18s${RST}  ${W}%4d files${RST}  ${DK}%s${RST}\n" \
+        "$t" "$cnt" "$(hr_size $bytes)"
+    done
+  else
+    echo -e "  ${LR}  Folder not found.${RST}"
+  fi
+
+  echo ""
+  separator
+
+  # Organised folder stats
+  echo -e "\n  ${LG}Organised Folder:${RST}  ${DK}$ORG_DIR${RST}"
+  if [[ -d "$ORG_DIR" ]]; then
+    local org_links; org_links=$(find "$ORG_DIR" -type l 2>/dev/null | wc -l)
+    local org_real;  org_real=$(find "$ORG_DIR" -type f ! -type l 2>/dev/null | wc -l)
+    local broken;    broken=$(find "$ORG_DIR" -type l ! -exec test -e {} \; -print 2>/dev/null | wc -l)
+
+    echo -e "  Symlinks: ${LG}$org_links${RST}   Real files: ${DK}$org_real${RST}   Broken links: ${LR}$broken${RST}"
+
+    if (( broken > 0 )); then
+      echo -e "\n  ${LR}⚠  $broken broken symlinks detected.${RST}"
+      echo -e "  ${DIM}  These point to files that were deleted from Telegram's folder.${RST}"
+      echo -ne "  ${LY}  Remove broken symlinks? [y/N]: ${RST}"; read -r yn
+      if [[ "$yn" =~ ^[Yy]$ ]]; then
+        local removed=0
+        while IFS= read -r link; do
+          rm "$link" && (( removed++ ))
+          log "BROKEN_LINK_REMOVED $link"
+        done < <(find "$ORG_DIR" -type l ! -exec test -e {} \; -print 2>/dev/null)
+        echo -e "  ${LG}✓ Removed $removed broken links.${RST}"
+      fi
+    fi
+  else
+    echo -e "  ${DK}  Not created yet.${RST}"
+  fi
+
+  press_enter
+}
+
+# ════════════════════════════════════════════════════════════
+#   6. SETTINGS
+# ════════════════════════════════════════════════════════════
+
+settings_menu() {
+  while true; do
+    banner
+    echo -e "  ${LM}⚙  Settings${RST}\n"
+    echo -e "  ${LG}1)${RST} Telegram download folder   ${DK}[$TG_DIR]${RST}"
+    echo -e "  ${LG}2)${RST} Organised output folder    ${DK}[$ORG_DIR]${RST}"
+    echo -e "  ${LY}3)${RST} Folder structure           ${DK}[$STRUCTURE]${RST}"
+    echo -e "  ${LB}4)${RST} Check dependencies"
+    echo -e "  ${LB}5)${RST} Open organised folder"
+    echo -e "  ${LB}6)${RST} Open Telegram folder"
+    echo -e "  ${LR}7)${RST} Remove ALL symlinks  ${DK}(undo everything)${RST}"
+    echo -e "  ${W}0)${RST} Back"
+    separator
+    echo -ne "  ${LB}Choice: ${RST}"; read -r c
+
+    case "$c" in
+      1)
+        echo -e "\n  ${DIM}Current: $TG_DIR${RST}"
+        echo -ne "  ${LB}▶ New path: ${RST}"; read -r np
+        np="${np/#\~/$HOME}"
+        if [[ -n "$np" ]]; then
+          TG_DIR="$np"
+          save_cfg
+          echo -e "  ${LG}✓ Updated.${RST}"
+        fi
+        press_enter
+        ;;
+      2)
+        echo -e "\n  ${DIM}Current: $ORG_DIR${RST}"
+        echo -ne "  ${LB}▶ New path: ${RST}"; read -r np
+        np="${np/#\~/$HOME}"
+        if [[ -n "$np" ]]; then
+          ORG_DIR="$np"
+          mkdir -p "$ORG_DIR"
+          save_cfg
+          echo -e "  ${LG}✓ Updated.${RST}"
+        fi
+        press_enter
+        ;;
+      3)
+        echo -e "\n  ${W}Folder structure mode:${RST}\n"
+        echo -e "  ${LB}1)${RST} ${BOLD}type${RST}       ${DK}PDFs/ Videos/ Images/ …${RST}"
+        echo -e "  ${LB}2)${RST} ${BOLD}date${RST}       ${DK}2024-01/ 2024-02/ …${RST}"
+        echo -e "  ${LB}3)${RST} ${BOLD}type-date${RST}  ${DK}PDFs/2024-01/ Videos/2024-02/ …${RST}"
+        echo -e "  ${LB}4)${RST} ${BOLD}flat${RST}       ${DK}everything in one folder${RST}"
+        echo ""
+        echo -ne "  ${LB}Choice [current: $STRUCTURE]: ${RST}"; read -r sc
+        case "$sc" in
+          1) STRUCTURE="type"      ;;
+          2) STRUCTURE="date"      ;;
+          3) STRUCTURE="type-date" ;;
+          4) STRUCTURE="flat"      ;;
+        esac
+        save_cfg
+        echo -e "  ${LG}✓ Structure set to: $STRUCTURE${RST}"
+        press_enter
+        ;;
+      4)
+        echo -e "\n  ${W}Dependencies:${RST}\n"
+        local tools=("inotifywait:inotify-tools" "notify-send:libnotify" "xdg-open:xdg-utils" "bc:bc")
+        for entry in "${tools[@]}"; do
+          local cmd="${entry%%:*}" pkg="${entry##*:}"
+          if command -v "$cmd" &>/dev/null; then
+            echo -e "  ${LG}✓${RST}  $cmd"
+          else
+            echo -e "  ${LR}✗${RST}  $cmd  ${DK}→ sudo dnf install $pkg${RST}"
+          fi
+        done
+        press_enter
+        ;;
+      5)
+        mkdir -p "$ORG_DIR"
+        xdg-open "$ORG_DIR" 2>/dev/null &
+        echo -e "  ${LG}✓ Opening $ORG_DIR…${RST}"
+        press_enter
+        ;;
+      6)
+        xdg-open "$TG_DIR" 2>/dev/null &
+        echo -e "  ${LG}✓ Opening $TG_DIR…${RST}"
+        press_enter
+        ;;
+      7)
+        echo -e "\n  ${LR}⚠  This removes ALL symlinks from $ORG_DIR${RST}"
+        echo -e "  ${DIM}  Original files in Telegram folder are NOT affected.${RST}\n"
+        echo -ne "  ${LR}Type 'yes' to confirm: ${RST}"; read -r conf
+        if [[ "$conf" == "yes" ]]; then
+          local removed=0
+          while IFS= read -r link; do
+            rm "$link" && (( removed++ ))
+          done < <(find "$ORG_DIR" -type l 2>/dev/null)
+          # Remove empty dirs
+          find "$ORG_DIR" -type d -empty -delete 2>/dev/null
+          log "UNDO_ALL removed=$removed"
+          echo -e "  ${LG}✓ Removed $removed symlinks.${RST}"
+        fi
+        press_enter
+        ;;
+      0) save_cfg; return ;;
+    esac
+  done
+}
+
+# ════════════════════════════════════════════════════════════
+#   MAIN MENU
+# ════════════════════════════════════════════════════════════
+
+main_menu() {
+  while true; do
+    banner
+
+    # Quick status line
+    local tg_count=0 watcher_status="${LR}● off${RST}"
+    [[ -d "$TG_DIR" ]] && tg_count=$(count_tg_files)
+    watcher_running && watcher_status="${LG}● watching${RST}"
+
+    echo -e "  ${DK}$tg_count files in Telegram folder  ·  Watcher: $watcher_status${RST}\n"
+
+    echo -e "  ${LG}1)${RST}  📦  Organise Now       ${DK}symlink everything in one shot${RST}"
+    echo -e "  ${LM}2)${RST}  👁   Auto-Watcher       ${DK}auto-organise new downloads${RST}"
+    echo -e "  ${LY}3)${RST}  🔍  Duplicate Detector  ${DK}find & fix real file copies${RST}"
+    echo -e "  ${LB}4)${RST}  🔎  Find File           ${DK}fuzzy search + open${RST}"
+    echo -e "  ${LB}5)${RST}  📊  Stats & Overview    ${DK}breakdown by type + size${RST}"
+    echo -e "  ${LM}s)${RST}  ⚙   Settings"
+    echo -e "  ${R}q)${RST}  ✕   Quit"
+    separator
+    echo -ne "  ${LB}Choice: ${RST}"; read -r choice
+
+    case "$choice" in
+      1) organise_now    ;;
+      2) watcher_menu    ;;
+      3) find_duplicates ;;
+      4) file_finder     ;;
+      5) show_stats      ;;
+      s|S) settings_menu ;;
+      q|Q)
+        if watcher_running; then
+          echo -e "\n  ${Y}⚠  Watcher is still running in background (pid $(cat "$WATCH_PID_FILE")).${RST}"
+          echo -ne "  ${DIM}Stop it before quitting? [Y/n]: ${RST}"; read -r sq
+          [[ ! "$sq" =~ ^[Nn]$ ]] && stop_watcher
+        fi
+        echo -e "\n${DK}  Bye.${RST}\n"; exit 0
+        ;;
+      *) echo -e "  ${LR}Invalid.${RST}"; sleep 0.4 ;;
+    esac
+  done
+}
+
+main_menu

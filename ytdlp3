@@ -1,0 +1,801 @@
+#!/usr/bin/bash
+# ╔══════════════════════════════════════════════════════════╗
+# ║          yt-dlp TUI  —  Termux Edition                  ║
+# ║   Smart URL Inspector + Collision-Safe Filenames        ║
+# ╚══════════════════════════════════════════════════════════╝
+# Requirements: yt-dlp, ffmpeg   →  pkg install yt-dlp ffmpeg
+# Optional:     aria2c           →  pkg install aria2
+# Usage:        chmod +x ytdlp-tui.sh && ./ytdlp-tui.sh
+#
+# Filename format examples:
+#   Video  → "My Video [1080p][mp4].mp4"
+#   Audio  → "My Song [mp3][192k].mp3"
+#   Playlist video → "PlaylistName/01 - My Video [720p][mp4].mp4"
+#   Playlist audio → "PlaylistName/01 - My Song [opus][160k].opus"
+#   Same video, different quality = different filename = no overwrite
+
+# ───────────────────── Colours ──────────────────────────────
+R='\033[0;31m'  ; LR='\033[1;31m'
+G='\033[0;32m'  ; LG='\033[1;32m'
+Y='\033[0;33m'  ; LY='\033[1;33m'
+B='\033[0;34m'  ; LB='\033[1;36m'
+M='\033[0;35m'  ; LM='\033[1;35m'
+W='\033[1;37m'  ; DIM='\033[2m'
+BOLD='\033[1m'  ; NC='\033[0m'
+IT='\e[3m'      ; NT='\e[0m'
+
+# ───────────────────── Config ────────────────────────────────
+CONFIG_DIR="$HOME/.config/ytdlp-tui"
+CONFIG_FILE="$CONFIG_DIR/config"
+HISTORY_FILE="$CONFIG_DIR/history.log"
+COOKIES_FILE="$CONFIG_DIR/cookies.txt"
+CACHE_FILE="$CONFIG_DIR/url_cache.tsv"   # URL cache: top-10 recent fetches
+CACHE_MAX=10
+mkdir -p "$CONFIG_DIR"
+
+DEFAULT_OUTPUT_DIR="$HOME/storage/downloads/yt-dlp"
+DEFAULT_AUDIO_FORMAT="mp3"
+DEFAULT_AUDIO_QUALITY="192"
+DEFAULT_CONCURRENT="4"
+
+[[ -f "$CONFIG_FILE" ]] && source "$CONFIG_FILE"
+
+OUTPUT_DIR="${OUTPUT_DIR:-$DEFAULT_OUTPUT_DIR}"
+AUDIO_FMT="${AUDIO_FMT:-$DEFAULT_AUDIO_FORMAT}"
+AUDIO_Q="${AUDIO_Q:-$DEFAULT_AUDIO_QUALITY}"
+CONCURRENT="${CONCURRENT:-$DEFAULT_CONCURRENT}"
+
+# Guard: create output dir, warn if it fails
+if ! mkdir -p "$OUTPUT_DIR" 2>/dev/null; then
+  echo -e "\n${LR}  ✗ Cannot create output dir: $OUTPUT_DIR${NC}"
+  echo -e "  ${Y}Please update it in Settings before downloading.${NC}"
+fi
+
+USE_ARIA2=false
+command -v aria2c &>/dev/null && USE_ARIA2=true
+
+# Clean up spinner on Ctrl-C so the terminal isn't left broken
+trap '_sigint_handler' INT
+_sigint_handler() {
+  spinner_stop 2>/dev/null
+  echo -e "\n${DIM}  Interrupted.${NC}\n"
+  exit 1
+}
+
+# ───────────────────── Helpers ───────────────────────────────
+press_enter() { echo -e "\n${DIM}  Press [Enter] to continue...${NC}"; read -r; }
+separator()   { echo -e "${DIM}  ──────────────────────────────────────────────${NC}"; }
+
+save_config() {
+  cat > "$CONFIG_FILE" <<EOF
+OUTPUT_DIR="$OUTPUT_DIR"
+AUDIO_FMT="$AUDIO_FMT"
+AUDIO_Q="$AUDIO_Q"
+CONCURRENT="$CONCURRENT"
+EOF
+}
+
+log_history() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [$2] [$3] $1" >> "$HISTORY_FILE"; }
+
+banner() {
+  clear
+  echo -e "${LB}${BOLD}"
+  echo -e "  ${G}╔═════════════════════════════════════════════╗"
+  echo -e "  ║   ${NC}🎬  ${LB}${BOLD}y t - d l p   T U I   ·  Termux    ${NT}   ${G}║"
+echo -e "  ║ ${M}made by :${B} _____  _____ __           ${G}        ║"
+echo -e "  ║       ${B}   /__  / |__  // /_____ ______   ${G}    ║"
+echo -e "  ║       ${B}     / /   /_ </ __/ __ \`/ ___/  ${G}     ║"
+echo -e "  ║       ${B}    / /_____/ / /_/ /_/ / /       ${G}    ║"
+echo -e "  ║       ${B}   /____/____/\__/\__,_/_/        ${G}    ║"
+  echo -e "  ╚═════════════════════════════════════════════╝${NC}"
+  echo -e "  ${DIM}Save to → ${LY}$OUTPUT_DIR${NC}"
+  separator
+}
+
+check_deps() {
+  local missing=()
+  command -v yt-dlp &>/dev/null || missing+=("yt-dlp")
+  command -v ffmpeg  &>/dev/null || missing+=("ffmpeg")
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    echo -e "\n${LR}  ✗ Missing: ${missing[*]}${NC}"
+    echo -e "  ${Y}Run:${NC} pkg install ${missing[*]}"
+    exit 1
+  fi
+}
+
+spinner_start() {
+  local msg="${1:-Fetching…}"
+  local sp='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+  (
+    local i=0
+    while true; do
+      printf "\r  ${LB}${sp:i++%${#sp}:1}${NC}  ${DIM}%s${NC}   " "$msg"
+      sleep 0.1
+    done
+  ) &
+  SPINNER_PID=$!
+}
+
+spinner_stop() {
+  kill "$SPINNER_PID" 2>/dev/null
+  wait "$SPINNER_PID" 2>/dev/null
+  printf "\r%-60s\r" " "
+}
+
+# ─────────────────── Output Templates ───────────────────────
+tpl_video_single()   { echo "$OUTPUT_DIR/%(title)s [%(height)sp][%(ext)s].%(ext)s"; }
+tpl_audio_single()   { echo "$OUTPUT_DIR/%(title)s [${AUDIO_FMT}][${AUDIO_Q}k].%(ext)s"; }
+tpl_video_playlist() { echo "$OUTPUT_DIR/%(playlist_title)s/%(playlist_index)s - %(title)s [%(height)sp][%(ext)s].%(ext)s"; }
+tpl_audio_playlist() { echo "$OUTPUT_DIR/%(playlist_title)s/%(playlist_index)s - %(title)s [${AUDIO_FMT}][${AUDIO_Q}k].%(ext)s"; }
+
+# ─────────────────── Common Args Builder ────────────────────
+build_base_args() {
+  BASE_ARGS=(
+    --progress
+    --no-warnings
+  )
+  $USE_ARIA2 && BASE_ARGS+=(
+    --downloader aria2c
+    --downloader-args "aria2c:-x${CONCURRENT} -s${CONCURRENT} -k1M"
+  )
+  [[ -f "$COOKIES_FILE" ]] && BASE_ARGS+=(--cookies "$COOKIES_FILE")
+}
+
+# ═══════════════════════════════════════════════════════════
+#   URL CACHE  (top-10 recent fetches, stored as TSV)
+#
+#   Format per line:
+#     URL <TAB> title <TAB> duration <TAB> uploader <TAB> playlist_count <TAB> raw_formats_b64
+#
+#   raw_formats is base64-encoded so newlines in it don't
+#   break the single-line-per-entry TSV structure.
+# ═══════════════════════════════════════════════════════════
+
+SEP=$'\x01'   # ── FIX: safe non-printable field separator (replaces fragile '|||')
+
+# Write a URL's fetched data into the cache.
+# Usage: cache_store "$URL" "$meta_line" "$raw_formats"
+cache_store() {
+  local url="$1" meta="$2" raw="$3"
+  local raw_b64
+  raw_b64=$(printf '%s' "$raw" | base64 | tr -d '\n')
+  touch "$CACHE_FILE"
+  # Remove any existing entry for this URL, then prepend the new one
+  local tmp
+  tmp=$(grep -v $'^[^\t]*\t' /dev/null; \
+        printf '%s\t%s\t%s\n' "$url" "$meta" "$raw_b64"; \
+        grep -v "^$(printf '%s' "$url" | sed 's/[^^]/[&]/g;s/\^/\\^/g')" "$CACHE_FILE" \
+          2>/dev/null | head -$(( CACHE_MAX - 1 )))
+  printf '%s\n' "$tmp" > "$CACHE_FILE"
+}
+
+# Look up a URL in the cache.
+# Sets globals on hit: VID_TITLE, VID_DURATION, VID_UPLOADER,
+#                      VID_PLAYLIST_COUNT, RAW_FORMAT_OUTPUT
+# Returns 0 on hit, 1 on miss.
+cache_lookup() {
+  local url="$1"
+  [[ ! -f "$CACHE_FILE" ]] && return 1
+  local line
+  line=$(grep "^$(printf '%s' "$url" | sed 's/[^^]/[&]/g;s/\^/\\^/g')"$'\t' "$CACHE_FILE" 2>/dev/null | head -1)
+  [[ -z "$line" ]] && return 1
+
+  local meta raw_b64
+  meta=$(printf '%s' "$line" | cut -f2)
+  raw_b64=$(printf '%s' "$line" | cut -f3)
+
+  # ── FIX: use non-printable $'\x01' as delimiter, not '|||' ──
+  IFS="$SEP" read -r VID_TITLE VID_DURATION VID_UPLOADER VID_PLAYLIST_COUNT <<< "$meta"
+  VID_TITLE="${VID_TITLE:-Unknown Title}"
+  VID_DURATION="${VID_DURATION:-?}"
+  VID_UPLOADER="${VID_UPLOADER:-?}"
+  VID_PLAYLIST_COUNT="${VID_PLAYLIST_COUNT:-0}"
+  RAW_FORMAT_OUTPUT=$(printf '%s' "$raw_b64" | base64 -d 2>/dev/null)
+  return 0
+}
+
+# ═══════════════════════════════════════════════════════════
+#   CORE: Smart URL Inspector
+# ═══════════════════════════════════════════════════════════
+
+ask_url() {
+  echo -e "\n${W}  Paste URL ${DIM}(YouTube, SoundCloud, Twitter/X, etc.)${NC}"
+  echo -e "  ${DIM}Leave blank to go back${NC}"
+  echo -ne "\n  ${LB}▶  ${NC}"; read -r URL
+  URL=$(echo "$URL" | tr -d '[:space:]')
+  [[ -z "$URL" ]] && return 1
+  return 0
+}
+
+# Fetch metadata + raw format table from URL.
+# Checks cache first — network only on miss.
+# Sets globals: VID_TITLE, VID_DURATION, VID_UPLOADER,
+#               VID_PLAYLIST_COUNT, RAW_FORMAT_OUTPUT
+inspect_url() {
+  echo ""
+
+  # ── Cache hit? ──────────────────────────────────────────
+  if cache_lookup "$URL"; then
+    echo -e "  ${DIM}⚡ Loaded from cache (instant)${NC}"
+    return 0
+  fi
+
+  # ── Cache miss — fetch from network ─────────────────────
+  spinner_start "Fetching video info"
+
+  local meta
+  # ── FIX: use $'\x01' as field separator instead of '|||'
+  #         so titles containing '|' don't corrupt parsing
+  meta=$(yt-dlp --no-warnings \
+    --print "%(title)s${SEP}%(duration_string)s${SEP}%(uploader)s${SEP}%(playlist_count)s" \
+    "$URL" 2>/dev/null | head -1)
+
+  local raw_formats
+  raw_formats=$(yt-dlp --no-warnings -F "$URL" 2>/dev/null)
+
+  spinner_stop
+
+  if [[ -z "$meta" && -z "$raw_formats" ]]; then
+    echo -e "  ${LR}✗ Could not fetch info. Check the URL or your connection.${NC}"
+    return 1
+  fi
+
+  # ── FIX: use $'\x01' separator (safe) ───────────────────
+  IFS="$SEP" read -r VID_TITLE VID_DURATION VID_UPLOADER VID_PLAYLIST_COUNT <<< "$meta"
+  VID_TITLE="${VID_TITLE:-Unknown Title}"
+  VID_DURATION="${VID_DURATION:-?}"
+  VID_UPLOADER="${VID_UPLOADER:-?}"
+  VID_PLAYLIST_COUNT="${VID_PLAYLIST_COUNT:-0}"
+  RAW_FORMAT_OUTPUT="$raw_formats"
+
+  # Store in cache for next time
+  cache_store "$URL" "$meta" "$raw_formats"
+  return 0
+}
+
+show_info_card() {
+  echo ""
+  echo -e "  ${BOLD}${W}  ┌─ Video Info ───────────────────────────────┐${NC}"
+  echo -e "  ${W}  │${NC} ${LY}${VID_TITLE:0:46}${NC}"
+  echo -e "  ${W}  │${NC} Duration: ${LG}$VID_DURATION${NC}   Uploader: ${LB}$VID_UPLOADER${NC}"
+  [[ "$VID_PLAYLIST_COUNT" =~ ^[0-9]+$ ]] && (( VID_PLAYLIST_COUNT > 1 )) && \
+    echo -e "  ${W}  │${NC} ${LM}Playlist — $VID_PLAYLIST_COUNT items${NC}"
+  echo -e "  ${W}  └────────────────────────────────────────────${NC}"
+  echo ""
+}
+
+# Parse video resolutions from RAW_FORMAT_OUTPUT
+# Sets: VIDEO_HEIGHTS[], VIDEO_FMTIDS[], VIDEO_LABELS[]
+parse_video_formats() {
+  VIDEO_HEIGHTS=()
+  VIDEO_FMTIDS=()
+  VIDEO_LABELS=()
+  while IFS= read -r line; do
+    [[ "$line" =~ ^(ID|---|\[) ]] && continue
+    [[ "$line" =~ "audio only" ]] && continue
+    [[ "$line" =~ "images" ]] && continue
+    # ── FIX: read all three fields in one awk call instead of three separate ones
+    local id ext res
+    read -r id ext res <<< "$(awk '{print $1, $2, $3}' <<< "$line")"
+    if [[ "$res" =~ ^[0-9]+x([0-9]+)$ ]]; then
+      local height="${BASH_REMATCH[1]}"
+      local dup=false
+      for h in "${VIDEO_HEIGHTS[@]}"; do [[ "$h" == "$height" ]] && dup=true; done
+      if ! $dup; then
+        VIDEO_HEIGHTS+=("$height")
+        VIDEO_FMTIDS+=("$id")
+        VIDEO_LABELS+=("${height}p  [${ext}]")
+      fi
+    fi
+  done <<< "$RAW_FORMAT_OUTPUT"
+}
+
+# Parse audio-only streams from RAW_FORMAT_OUTPUT
+# Sets: AUDIO_ONLY_IDS[], AUDIO_ONLY_LABELS[]
+parse_audio_formats() {
+  AUDIO_ONLY_IDS=()
+  AUDIO_ONLY_LABELS=()
+  while IFS= read -r line; do
+    [[ "$line" =~ ^(ID|---|\[) ]] && continue
+    # ── FIX: clarified filter logic (skip lines that are NOT audio-only)
+    [[ "$line" =~ "audio only" ]] || continue
+    local id ext abr
+    # ── FIX: one awk call for all fields
+    read -r id ext <<< "$(awk '{print $1, $2}' <<< "$line")"
+    abr=$(grep -oP '[0-9]+k' <<< "$line" | head -1)
+    abr="${abr:-?k}"
+    AUDIO_ONLY_IDS+=("$id")
+    AUDIO_ONLY_LABELS+=("${ext^^}  ${abr}")
+  done <<< "$RAW_FORMAT_OUTPUT"
+}
+
+# Show video quality picker — lists resolutions actually available for this URL
+# Sets: CHOSEN_VID_FORMAT
+pick_video_quality_from_url() {
+  parse_video_formats
+
+  if [[ ${#VIDEO_HEIGHTS[@]} -eq 0 ]]; then
+    echo -e "  ${Y}⚠  No separate streams found — using best available.${NC}"
+    CHOSEN_VID_FORMAT="bestvideo+bestaudio/best"
+    return
+  fi
+
+  # Sort heights descending
+  local n=${#VIDEO_HEIGHTS[@]}
+  for (( i=0; i<n-1; i++ )); do
+    for (( j=0; j<n-i-1; j++ )); do
+      if (( VIDEO_HEIGHTS[j] < VIDEO_HEIGHTS[j+1] )); then
+        local tmp=${VIDEO_HEIGHTS[$j]};  VIDEO_HEIGHTS[$j]=${VIDEO_HEIGHTS[$((j+1))]};  VIDEO_HEIGHTS[$((j+1))]=$tmp
+        tmp=${VIDEO_FMTIDS[$j]};         VIDEO_FMTIDS[$j]=${VIDEO_FMTIDS[$((j+1))]};   VIDEO_FMTIDS[$((j+1))]=$tmp
+        tmp=${VIDEO_LABELS[$j]};         VIDEO_LABELS[$j]=${VIDEO_LABELS[$((j+1))]};   VIDEO_LABELS[$((j+1))]=$tmp
+      fi
+    done
+  done
+
+  echo -e "  ${W}Available resolutions for this URL:${NC}\n"
+  for (( i=0; i<${#VIDEO_HEIGHTS[@]}; i++ )); do
+    local tag=""
+    (( i == 0 )) && tag="  ${LG}← highest${NC}"
+    echo -e "  ${LB}$((i+1)))${NC}  ${VIDEO_LABELS[$i]}${tag}"
+  done
+  local auto=$(( ${#VIDEO_HEIGHTS[@]} + 1 ))
+  echo -e "  ${LB}${auto})${NC}  Best available  ${DIM}(auto)${NC}"
+  echo ""
+  echo -ne "  ${LB}Quality [1]: ${NC}"; read -r qc
+
+  if [[ "$qc" =~ ^[0-9]+$ ]] && (( qc >= 1 && qc <= ${#VIDEO_HEIGHTS[@]} )); then
+    local idx=$(( qc - 1 ))
+    local h=${VIDEO_HEIGHTS[$idx]}
+    CHOSEN_VID_FORMAT="bestvideo[height<=${h}]+bestaudio/best[height<=${h}]"
+    echo -e "  ${LG}✓ ${VIDEO_LABELS[$idx]}${NC}"
+  else
+    CHOSEN_VID_FORMAT="bestvideo+bestaudio/best"
+    echo -e "  ${LG}✓ Best available${NC}"
+  fi
+}
+
+# Show audio options — lists actual streams + lets user pick output format/bitrate
+# Sets: CHOSEN_AUDIO_STREAM, AUDIO_FMT, AUDIO_Q
+pick_audio_quality_from_url() {
+  parse_audio_formats
+
+  echo -e "  ${W}Output format:${NC}\n"
+  echo -e "  ${LB}1)${NC} MP3   ${LB}2)${NC} M4A   ${LB}3)${NC} OPUS  ${LB}4)${NC} FLAC"
+  echo -ne "\n  ${LB}Format [1]: ${NC}"; read -r af
+  case "$af" in
+    2) AUDIO_FMT="m4a"  ;;
+    3) AUDIO_FMT="opus" ;;
+    4) AUDIO_FMT="flac" ;;
+    *) AUDIO_FMT="mp3"  ;;
+  esac
+
+  if [[ "$AUDIO_FMT" == "mp3" || "$AUDIO_FMT" == "m4a" ]]; then
+    echo -e "\n  ${W}Bitrate:${NC}\n"
+    echo -e "  ${LB}1)${NC} 320k  ${LB}2)${NC} 256k  ${LB}3)${NC} 192k  ${LB}4)${NC} 128k  ${LB}5)${NC} 64k"
+    echo -ne "\n  ${LB}Bitrate [3 = 192k]: ${NC}"; read -r bq
+    case "$bq" in
+      1) AUDIO_Q="320" ;; 2) AUDIO_Q="256" ;;
+      4) AUDIO_Q="128" ;; 5) AUDIO_Q="64"  ;;
+      *) AUDIO_Q="192" ;;
+    esac
+  else
+    AUDIO_Q="best"
+  fi
+
+  if [[ ${#AUDIO_ONLY_IDS[@]} -gt 0 ]]; then
+    echo -e "\n  ${W}Available audio streams for this URL:${NC}\n"
+    for (( i=0; i<${#AUDIO_ONLY_IDS[@]}; i++ )); do
+      local tag=""; (( i == 0 )) && tag="  ${LG}← best${NC}"
+      echo -e "  ${LB}$((i+1)))${NC}  ${AUDIO_ONLY_LABELS[$i]}  ${DIM}(id: ${AUDIO_ONLY_IDS[$i]})${NC}${tag}"
+    done
+    local auto=$(( ${#AUDIO_ONLY_IDS[@]} + 1 ))
+    echo -e "  ${LB}${auto})${NC}  Best available  ${DIM}(auto)${NC}"
+    echo ""
+    echo -ne "  ${LB}Stream [1]: ${NC}"; read -r sc
+    if [[ "$sc" =~ ^[0-9]+$ ]] && (( sc >= 1 && sc <= ${#AUDIO_ONLY_IDS[@]} )); then
+      CHOSEN_AUDIO_STREAM="${AUDIO_ONLY_IDS[$((sc-1))]}"
+      echo -e "  ${LG}✓ ${AUDIO_ONLY_LABELS[$((sc-1))]}${NC}"
+    else
+      CHOSEN_AUDIO_STREAM="bestaudio"
+      echo -e "  ${LG}✓ Best available${NC}"
+    fi
+  else
+    CHOSEN_AUDIO_STREAM="bestaudio"
+  fi
+}
+
+# ═══════════════════════════════════════════════════════════
+#   Download Flows
+# ═══════════════════════════════════════════════════════════
+
+smart_download() {
+  banner
+  echo -e "  ${LG}${BOLD}▶ Smart Download${NC}"
+  echo -e "  ${DIM}Paste any URL — we'll show the real available options${NC}\n"
+
+  ask_url || return
+  inspect_url || { press_enter; return; }
+  show_info_card
+
+  # ── FIX: initialise playlist state here, not at file scope ──
+  local is_playlist=false
+  local -a PLAYLIST_ARGS=(--no-playlist)
+
+  # Playlist detection
+  if [[ "$VID_PLAYLIST_COUNT" =~ ^[0-9]+$ ]] && (( VID_PLAYLIST_COUNT > 1 )); then
+    echo -e "  ${LM}This URL contains a playlist (${VID_PLAYLIST_COUNT} items).${NC}\n"
+    echo -e "  ${LB}1)${NC} Download entire playlist"
+    echo -e "  ${LB}2)${NC} Download only this video"
+    echo -e "  ${LB}3)${NC} Download a range of items  ${DIM}(e.g. 5-20)${NC}"
+    echo ""
+    echo -ne "  ${LB}Choice [1]: ${NC}"; read -r plc
+    case "$plc" in
+      2)
+        is_playlist=false
+        PLAYLIST_ARGS=(--no-playlist)
+        ;;
+      3)
+        echo -ne "  ${LB}Range (e.g. 1-10, 3,5,7): ${NC}"; read -r plrange
+        if [[ -n "$plrange" ]]; then
+          is_playlist=true
+          PLAYLIST_ARGS=(--playlist-items "$plrange")
+        else
+          is_playlist=true
+          PLAYLIST_ARGS=()
+        fi
+        ;;
+      *)
+        is_playlist=true
+        PLAYLIST_ARGS=()
+        ;;
+    esac
+  fi
+
+  separator
+  echo -e "\n  ${W}What to download?${NC}\n"
+  echo -e "  ${LG}1)${NC}  📹  Video  ${DIM}(MP4)${NC}"
+  echo -e "  ${LY}2)${NC}  🎵  Audio only"
+  echo -e "  ${LB}3)${NC}  ✎   Subtitles only"
+  echo -e "  ${LM}4)${NC}  📹🎵 Video + Audio as separate files"
+  echo -e "  ${DIM}0)${NC}  ←   Back"
+  echo ""
+  echo -ne "  ${LB}Choice [1]: ${NC}"; read -r dtype
+  separator
+
+  case "$dtype" in
+    0) return ;;
+    2) _do_audio_download ;;
+    3) _do_subtitle_download ;;
+    4) _do_video_download; _do_audio_download ;;
+    *) _do_video_download ;;
+  esac
+}
+
+_do_video_download() {
+  echo -e "\n  ${W}${BOLD}Select Video Quality${NC}\n"
+  pick_video_quality_from_url
+
+  # ── NEW: optional clip/trim ──────────────────────────────
+  echo -e "\n  ${W}Clip a specific segment?${NC}"
+  echo -ne "  ${LB}[y/N]: ${NC}"; read -r clip_yn
+  local clip_args=()
+  if [[ "$clip_yn" =~ ^[Yy]$ ]]; then
+    echo -ne "  ${LB}Start time ${DIM}(e.g. 00:01:30): ${NC}"; read -r clip_start
+    echo -ne "  ${LB}End time   ${DIM}(e.g. 00:03:00): ${NC}"; read -r clip_end
+    if [[ -n "$clip_start" && -n "$clip_end" ]]; then
+      clip_args=(--download-sections "*${clip_start}-${clip_end}" --force-keyframes-at-cuts)
+    else
+      echo -e "  ${Y}⚠  Times incomplete — downloading full video.${NC}"
+    fi
+  fi
+
+  echo -e "\n  ${W}Embed subtitles?${NC}"
+  echo -ne "  ${LB}[y/N]: ${NC}"; read -r sub_yn
+
+  # ── NEW: file size estimate before confirming ────────────
+  echo ""
+  spinner_start "Estimating file size"
+  local size_est
+  size_est=$(yt-dlp --no-warnings \
+    --print "%(filesize_approx)s" \
+    -f "$CHOSEN_VID_FORMAT" "$URL" 2>/dev/null | head -1)
+  spinner_stop
+  if [[ "$size_est" =~ ^[0-9]+$ ]]; then
+    local mb=$(( size_est / 1024 / 1024 ))
+    echo -e "  ${DIM}Estimated size: ${LY}~${mb} MB${NC}"
+    echo -ne "  ${LB}Continue? [Y/n]: ${NC}"; read -r go_yn
+    [[ "$go_yn" =~ ^[Nn]$ ]] && return
+  fi
+
+  build_base_args
+
+  if $is_playlist; then
+    OUT_TPL=$(tpl_video_playlist)
+  else
+    OUT_TPL=$(tpl_video_single)
+  fi
+
+  local ARGS=("${BASE_ARGS[@]}"
+    --output "$OUT_TPL"
+    "${PLAYLIST_ARGS[@]}"
+    "${clip_args[@]}"
+    -f "$CHOSEN_VID_FORMAT"
+    --merge-output-format mp4)
+  [[ "$sub_yn" =~ ^[Yy]$ ]] && ARGS+=(--write-auto-subs --embed-subs --sub-langs "en.*")
+
+  echo -e "\n${LG}  Downloading…${NC}\n"
+  yt-dlp "${ARGS[@]}" "$URL"
+  local s=$?
+  [[ $s -eq 0 ]] && { echo -e "\n${LG}  ✓ Done!${NC}"; log_history "$URL" "VIDEO" "OK"; } \
+                 || { echo -e "\n${LR}  ✗ Failed (exit $s)${NC}"; log_history "$URL" "VIDEO" "FAIL"; }
+  press_enter
+}
+
+_do_audio_download() {
+  echo -e "\n  ${W}${BOLD}Select Audio Options${NC}\n"
+  pick_audio_quality_from_url
+
+  # ── NEW: optional clip/trim ──────────────────────────────
+  echo -e "\n  ${W}Clip a specific segment?${NC}"
+  echo -ne "  ${LB}[y/N]: ${NC}"; read -r clip_yn
+  local clip_args=()
+  if [[ "$clip_yn" =~ ^[Yy]$ ]]; then
+    echo -ne "  ${LB}Start time ${DIM}(e.g. 00:01:30): ${NC}"; read -r clip_start
+    echo -ne "  ${LB}End time   ${DIM}(e.g. 00:03:00): ${NC}"; read -r clip_end
+    if [[ -n "$clip_start" && -n "$clip_end" ]]; then
+      clip_args=(--download-sections "*${clip_start}-${clip_end}" --force-keyframes-at-cuts)
+    else
+      echo -e "  ${Y}⚠  Times incomplete — downloading full audio.${NC}"
+    fi
+  fi
+
+  echo -e "\n  ${W}Embed thumbnail as cover art?${NC}"
+  echo -ne "  ${LB}[Y/n]: ${NC}"; read -r th_yn
+  echo -e "  ${W}Embed metadata tags?${NC}"
+  echo -ne "  ${LB}[Y/n]: ${NC}"; read -r mt_yn
+
+  build_base_args
+
+  if $is_playlist; then
+    OUT_TPL=$(tpl_audio_playlist)
+  else
+    OUT_TPL=$(tpl_audio_single)
+  fi
+
+  local ARGS=("${BASE_ARGS[@]}"
+    --output "$OUT_TPL"
+    "${PLAYLIST_ARGS[@]}"
+    "${clip_args[@]}"
+    -f "$CHOSEN_AUDIO_STREAM"
+    -x --audio-format "$AUDIO_FMT")
+  [[ "$AUDIO_FMT" == "mp3" || "$AUDIO_FMT" == "m4a" ]] && ARGS+=(--audio-quality "${AUDIO_Q}K")
+  [[ ! "$th_yn" =~ ^[Nn]$ ]] && ARGS+=(--embed-thumbnail --convert-thumbnails jpg)
+  [[ ! "$mt_yn" =~ ^[Nn]$ ]] && ARGS+=(--embed-metadata --add-metadata)
+
+  echo -e "\n${LG}  Downloading audio…${NC}\n"
+  yt-dlp "${ARGS[@]}" "$URL"
+  local s=$?
+  [[ $s -eq 0 ]] && { echo -e "\n${LG}  ✓ Done!${NC}"; log_history "$URL" "AUDIO" "OK"; } \
+                 || { echo -e "\n${LR}  ✗ Failed (exit $s)${NC}"; log_history "$URL" "AUDIO" "FAIL"; }
+  press_enter
+}
+
+_do_subtitle_download() {
+  echo -e "\n  ${W}Language codes ${DIM}(e.g. en,ja — blank = all)${NC}"
+  echo -ne "  ${LB}Langs: ${NC}"; read -r langs
+  [[ -z "$langs" ]] && langs="all"
+  echo -e "\n  ${W}Format:  ${LB}1)${NC} SRT  ${LB}2)${NC} VTT  ${LB}3)${NC} ASS"
+  echo -ne "  ${LB}[1]: ${NC}"; read -r sfmt
+  case "$sfmt" in 2) SF="vtt";; 3) SF="ass";; *) SF="srt";; esac
+
+  echo -e "\n${LG}  Downloading subtitles…${NC}\n"
+  yt-dlp --write-subs --write-auto-subs \
+    --sub-langs "$langs" --sub-format "$SF" --skip-download \
+    --output "$OUTPUT_DIR/%(title)s.%(ext)s" \
+    "${PLAYLIST_ARGS[@]}" "$URL"
+  press_enter
+}
+
+# ── Batch Download ───────────────────────────────────────────
+batch_download() {
+  banner
+  echo -e "  ${LM}⇶ Batch Download${NC}\n"
+  echo -e "  ${W}Path to URL list file ${DIM}(one URL per line)${NC}"
+  echo -ne "  ${LB}File: ${NC}"; read -r bfile
+  bfile="${bfile/#\~/$HOME}"
+  [[ ! -f "$bfile" ]] && { echo -e "  ${LR}✗ Not found.${NC}"; press_enter; return; }
+  local count; count=$(grep -c 'http' "$bfile")
+  echo -e "\n  ${LG}Found ${count} URLs.${NC}\n"
+  echo -e "  ${LB}1)${NC} Video   ${LY}2)${NC} Audio"
+  echo -ne "\n  ${LB}Choice [1]: ${NC}"; read -r btype
+  build_base_args
+  if [[ "$btype" == "2" ]]; then
+    ARGS=("${BASE_ARGS[@]}"
+      --output "$OUTPUT_DIR/%(title)s [${AUDIO_FMT}][${AUDIO_Q}k].%(ext)s"
+      -x --audio-format "$AUDIO_FMT"
+      --audio-quality "${AUDIO_Q}K"
+      --embed-thumbnail --embed-metadata)
+  else
+    # ── FIX: batch video now asks for quality the same way smart download does ──
+    echo -e "\n  ${W}Video quality:${NC}\n"
+    echo -e "  ${LB}1)${NC} Best available  ${LB}2)${NC} 1080p max  ${LB}3)${NC} 720p max  ${LB}4)${NC} 480p max"
+    echo -ne "\n  ${LB}Choice [1]: ${NC}"; read -r bvq
+    local bvfmt
+    case "$bvq" in
+      2) bvfmt="bestvideo[height<=1080]+bestaudio/best[height<=1080]" ;;
+      3) bvfmt="bestvideo[height<=720]+bestaudio/best[height<=720]"   ;;
+      4) bvfmt="bestvideo[height<=480]+bestaudio/best[height<=480]"   ;;
+      *) bvfmt="bestvideo+bestaudio/best" ;;
+    esac
+    ARGS=("${BASE_ARGS[@]}"
+      --output "$OUTPUT_DIR/%(title)s [%(height)sp][%(ext)s].%(ext)s"
+      -f "$bvfmt"
+      --merge-output-format mp4)
+  fi
+  echo -e "\n${LG}  Starting batch…${NC}\n"
+  yt-dlp "${ARGS[@]}" --batch-file "$bfile"
+  press_enter
+}
+
+# ── History ──────────────────────────────────────────────────
+view_history() {
+  banner
+  echo -e "  ${LB}📋 Download History${NC}\n"
+  if [[ ! -s "$HISTORY_FILE" ]]; then
+    echo -e "  ${DIM}No history yet.${NC}"; press_enter; return
+  fi
+  # ── NEW: option 5 = re-download a past entry ────────────
+  echo -e "  ${LG}1)${NC} Last 20   ${LY}2)${NC} All   ${LY}3)${NC} Search   ${LM}5)${NC} Re-download   ${LR}4)${NC} Clear"
+  echo -ne "\n  ${LB}Choice [1]: ${NC}"; read -r hc
+  case "$hc" in
+    2) less "$HISTORY_FILE" ;;
+    3) echo -ne "  ${LB}Search: ${NC}"; read -r hs
+       local results
+       results=$(grep --color=always "$hs" "$HISTORY_FILE" 2>/dev/null)
+       if [[ -z "$results" ]]; then
+         echo -e "  ${Y}No matches for \"$hs\".${NC}"
+       else
+         printf '%s\n' "$results" | less -R
+       fi
+       ;;
+    4) echo -ne "  ${LR}Clear? [y/N]: ${NC}"; read -r cc
+       [[ "$cc" =~ ^[Yy]$ ]] && > "$HISTORY_FILE" && echo -e "  ${LG}Cleared.${NC}" ;;
+    5) _redownload_from_history ;;
+    *) tail -20 "$HISTORY_FILE" ;;
+  esac
+  press_enter
+}
+
+# Pick a past URL from history and re-enter the download flow
+_redownload_from_history() {
+  echo ""
+  # Extract unique URLs from history (4th field, reversed so newest first)
+  local -a hist_urls
+  while IFS= read -r line; do
+    local u
+    u=$(awk '{print $NF}' <<< "$line")
+    [[ "$u" =~ ^https?:// ]] && hist_urls+=("$u")
+  done < <(tac "$HISTORY_FILE" 2>/dev/null)
+
+  # Deduplicate while preserving order
+  local -a uniq_urls=()
+  local seen=""
+  for u in "${hist_urls[@]}"; do
+    [[ "$seen" == *"|||$u|||"* ]] && continue
+    seen+="|||$u|||"
+    uniq_urls+=("$u")
+    (( ${#uniq_urls[@]} >= 15 )) && break
+  done
+
+  if [[ ${#uniq_urls[@]} -eq 0 ]]; then
+    echo -e "  ${Y}No URLs in history yet.${NC}"; return
+  fi
+
+  echo -e "  ${W}Recent downloads:${NC}\n"
+  for (( i=0; i<${#uniq_urls[@]}; i++ )); do
+    echo -e "  ${LB}$((i+1)))${NC}  ${DIM}${uniq_urls[$i]:0:60}${NC}"
+  done
+  echo ""
+  echo -ne "  ${LB}Pick number (or Enter to cancel): ${NC}"; read -r pick
+  if [[ "$pick" =~ ^[0-9]+$ ]] && (( pick >= 1 && pick <= ${#uniq_urls[@]} )); then
+    URL="${uniq_urls[$((pick-1))]}"
+    echo -e "\n  ${LG}✓ URL loaded: ${DIM}${URL:0:60}${NC}"
+    inspect_url || { press_enter; return; }
+    show_info_card
+    # Re-enter the download type menu
+    local is_playlist=false
+    local -a PLAYLIST_ARGS=(--no-playlist)
+    separator
+    echo -e "\n  ${W}What to download?${NC}\n"
+    echo -e "  ${LG}1)${NC}  📹  Video  ${LB}2)${NC}  🎵  Audio only  ${LM}3)${NC}  ✎  Subtitles"
+    echo -ne "\n  ${LB}Choice [1]: ${NC}"; read -r dtype
+    case "$dtype" in
+      2) _do_audio_download ;;
+      3) _do_subtitle_download ;;
+      *) _do_video_download ;;
+    esac
+  fi
+}
+
+# ── Settings ─────────────────────────────────────────────────
+settings_menu() {
+  while true; do
+    banner
+    echo -e "  ${LM}⚙️  Settings${NC}\n"
+    echo -e "  ${LG}1)${NC} Output directory    ${DIM}[$OUTPUT_DIR]${NC}"
+    echo -e "  ${LY}2)${NC} Default audio fmt   ${DIM}[$AUDIO_FMT]${NC}"
+    echo -e "  ${LY}3)${NC} Default audio kbps  ${DIM}[${AUDIO_Q}k]${NC}"
+    echo -e "  ${LY}4)${NC} aria2c connections  ${DIM}[$CONCURRENT]${NC}"
+    echo -e "  ${LB}5)${NC} Import cookies.txt"
+    echo -e "  ${LM}6)${NC} Update yt-dlp"
+    echo -e "  ${LM}7)${NC} Version info"
+    echo -e "  ${LR}8)${NC} Clear URL cache     ${DIM}[$( [[ -f "$CACHE_FILE" ]] && wc -l < "$CACHE_FILE" || echo 0 ) entries]${NC}"
+    echo -e "  ${W}0)${NC} Back"
+    separator
+    echo -ne "  ${LB}Choice: ${NC}"; read -r sc
+    case "$sc" in
+      1) echo -ne "  ${LB}New dir: ${NC}"; read -r nd
+         if [[ -n "$nd" ]]; then
+           nd="${nd/#\~/$HOME}"
+           if mkdir -p "$nd" 2>/dev/null; then
+             OUTPUT_DIR="$nd"
+             echo -e "  ${LG}✓ Saved.${NC}"
+           else
+             echo -e "  ${LR}✗ Could not create that directory.${NC}"
+           fi
+         fi ;;
+      2) echo -ne "  ${LB}Format (mp3/m4a/opus/flac/wav): ${NC}"; read -r nf
+         # ── FIX: validate audio format against allowed list ──
+         if [[ "$nf" =~ ^(mp3|m4a|opus|flac|wav)$ ]]; then
+           AUDIO_FMT="$nf"
+           echo -e "  ${LG}✓ Set to $AUDIO_FMT${NC}"
+         elif [[ -n "$nf" ]]; then
+           echo -e "  ${LR}✗ Unknown format. Choose from: mp3 m4a opus flac wav${NC}"
+         fi ;;
+      3) echo -ne "  ${LB}Kbps: ${NC}"; read -r nq
+         [[ "$nq" =~ ^[0-9]+$ ]] && AUDIO_Q="$nq" ;;
+      4) echo -ne "  ${LB}Connections: ${NC}"; read -r nc_in
+         [[ "$nc_in" =~ ^[0-9]+$ ]] && CONCURRENT="$nc_in" ;;
+      5) echo -ne "  ${LB}Path: ${NC}"; read -r ck; ck="${ck/#\~/$HOME}"
+         [[ -f "$ck" ]] && cp "$ck" "$COOKIES_FILE" && echo -e "  ${LG}✓ Saved.${NC}" \
+                        || echo -e "  ${LR}✗ Not found.${NC}" ;;
+      6) yt-dlp -U ;;
+      7) echo -e "\n  yt-dlp  ${LG}$(yt-dlp --version)${NC}"
+         echo -e "  ffmpeg  ${LG}$(ffmpeg -version 2>/dev/null | head -1 | awk '{print $3}')${NC}"
+         $USE_ARIA2 && echo -e "  aria2c  ${LG}$(aria2c --version 2>/dev/null | head -1)${NC}" \
+                    || echo -e "  aria2c  ${LR}not installed${NC}" ;;
+      8) echo -ne "  ${LR}Clear URL cache? [y/N]: ${NC}"; read -r clc
+         [[ "$clc" =~ ^[Yy]$ ]] && > "$CACHE_FILE" && echo -e "  ${LG}✓ Cache cleared.${NC}" ;;
+      0) save_config; return ;;
+    esac
+    save_config; press_enter
+  done
+}
+
+# ═══════════════════════════════════════════════════════════
+#   Main Menu
+# ═══════════════════════════════════════════════════════════
+main_menu() {
+  check_deps
+  while true; do
+    banner
+    echo -e "  ${W}${BOLD}Choose an option:${NC}\n"
+    echo -e "  ${LG}1)${NC}  🔗  Smart Download  ${DIM}← paste URL, see real available options${NC}"
+    echo -e "  ${LM}2)${NC}  🗄️  Batch Download  ${DIM}(from ${LY}.txt${NC} file of URLs)${NC}"
+    echo -e "  ${LB}h)${NC}  📋  History"
+    echo -e "  ${M}s)${NC}  ⚙️  Settings"
+    echo -e "  ${R}q)${NC}  ❌  Quit"
+    separator
+    echo -ne "  ${LB}Choice: ${NC}"; read -r choice
+    case "$choice" in
+      1)   smart_download  ;;
+      2)   batch_download  ;;
+      h|H) view_history    ;;
+      s|S) settings_menu   ;;
+      q|Q) echo -e "\n${DIM}  Bye 👋${NC}\n"; exit 0 ;;
+      *)   echo -e "  ${LR}Invalid.${NC}"; sleep 0.5 ;;
+    esac
+  done
+}
+
+main_menu
